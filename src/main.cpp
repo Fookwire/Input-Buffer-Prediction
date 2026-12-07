@@ -2606,7 +2606,8 @@ namespace {
             }
             ++objects;
             auto r = o->getObjectRect();
-            mark(coll ? solid : special, std::min(r.getMinX(), o->m_positionX), std::max(r.getMaxX(), o->m_positionX));
+            float ox = static_cast<float>(o->m_positionX);
+            mark(coll ? solid : special, std::min(r.getMinX(), ox), std::max(r.getMaxX(), ox));
             if (o->m_groups && o->m_groupCount > 0) {
                 if (levelMap.mobile.size() < MOBILE_MAX) {
                     levelMap.mobile.push_back(o);
