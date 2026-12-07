@@ -284,7 +284,8 @@ namespace {
         bool dashAutoRelease = false;  // v2.16: let go of a dash for you when it would crash
         bool autoDash = false;       // v2.16: the current auto-release ended a dash
         std::unordered_set<GameObject*> orbsUsed;  // v2.16: orbs the ghost actually used this run
-        bool moreTime = true;        // v2.43: at spots you keep dying, delay to give you more time
+        bool moreTime = false;       // v2.43: at spots you keep dying, delay to give you more time (v3.1: off by default)
+        bool stayOnPath = false;     // v3.1: experimental "stay on your path" (see the LevelMap / learned path code)
         bool ballSmart = true;       // v2.45: ball landing rules + spam guard
         bool swingSmart = true;      // v2.51: swing "could you have flipped back" scoring + spam guard
         bool train = false;          // v2.51: training mode: predict, never delay, show how early you were
@@ -736,6 +737,7 @@ namespace {
         buf.heatmap = mod->getSettingValue<bool>("death-heatmap");
         buf.saveDing = mod->getSettingValue<bool>("save-ding");
         buf.moreTime = mod->getSettingValue<bool>("more-time-death-spots");
+        buf.stayOnPath = mod->getSettingValue<bool>("stay-on-path");
         buf.dashAutoRelease = mod->getSettingValue<bool>("dash-auto-release");
         buf.perfLog = mod->getSettingValue<bool>("perf-log");
         buf.shipBuffer = mod->getSettingValue<bool>("ship-buffer");
@@ -2350,7 +2352,11 @@ namespace {
         return memory.size();
     }
 
+    void savePath();
+    void loadPath();
+
     void saveMemory() {
+        savePath();  // v3.1: your learned path (only written when it changed)
         if (!memoryDirty || memoryKey.empty()) {
             return;
         }
@@ -2370,6 +2376,7 @@ namespace {
         pending.active = false;
         memoryKey.clear();
         if (!level) {
+            loadPath();
             return;
         }
         int id = level->m_levelID.value();
@@ -2422,6 +2429,7 @@ namespace {
         if (!memory.empty()) {
             say("memory: {} spots learned on this level", memory.size());
         }
+        loadPath();  // v3.1
     }
 
     void memoryChanged() {
@@ -2536,6 +2544,452 @@ namespace {
     bool memoryRisky(int slice) {
         auto spot = spotAround(slice);
         return spot.deaths >= 3;
+    }
+
+    // ===== v3.1 Stay on your path (experimental, the "stay-on-path" setting, off by default) =====
+    // A delay that keeps you alive isn't always the right one: it can send you under a block
+    // instead of over it, past a portal you take, or onto an orb you didn't want. With the setting
+    // on, a delay is only used if the delayed run stays on the path you take (learned from your
+    // own runs) and touches the same orbs / portals / gravity changes as your click would. If
+    // no delay does, your click goes through as you made it.
+    // When a level loads, a level map marks where nothing can be hit: clicks there skip the
+    // prediction completely (no ghost runs at all).
+    // With the setting off, none of this runs: no map, no recording, no checks.
+
+    // --- the level map, built once per level (on its first tick) ---
+    constexpr int NO_COL = INT_MAX;
+    constexpr size_t MOBILE_MAX = 2000;  // more objects that triggers could move: no open stretches in that level
+    constexpr int MAP_MAX_COLS = 400000;  // 6 million units: far past any real level
+
+    struct LevelMap {
+        bool ready = false;
+        std::vector<int> nextSolid;       // per column: the first column at or after it with a colliding object
+        std::vector<int> nextSpecial;     // ...with an orb, pad or portal
+        std::vector<GameObject*> mobile;  // colliding / special objects in groups (only those can be moved or toggled)
+        bool mobileOk = true;             // false: too many of them to check live
+    } levelMap;
+
+    void forgetLevelMap() {
+        levelMap = {};
+    }
+
+    void buildLevelMap(PlayLayer* layer) {
+        auto start = std::chrono::steady_clock::now();
+        levelMap = {};
+        levelMap.ready = true;
+        if (!layer || !layer->m_objects) {
+            return;
+        }
+        std::vector<uint8_t> solid, special;
+        auto mark = [](std::vector<uint8_t>& v, float x0, float x1) {
+            int a = std::max(0, static_cast<int>(std::floor(x0 / SLICE)));
+            int b = std::min(MAP_MAX_COLS - 1, static_cast<int>(std::floor(x1 / SLICE)));
+            if (b < a) {
+                return;
+            }
+            if (static_cast<int>(v.size()) <= b) {
+                v.resize(b + 1, 0);
+            }
+            std::fill(v.begin() + a, v.begin() + b + 1, uint8_t(1));
+        };
+        constexpr uint64_t SPECIAL = INTERACT_TYPES | STOP_TYPES;
+        size_t objects = 0;
+        for (auto* o : CCArrayExt<GameObject*>(layer->m_objects)) {
+            if (!o) {
+                continue;
+            }
+            auto type = static_cast<unsigned>(o->m_objectType);
+            uint64_t bit = type < 64 ? (1ull << type) : 0;
+            bool coll = (COLLIDING_TYPES & bit) != 0;
+            if (!coll && !(SPECIAL & bit)) {
+                continue;
+            }
+            ++objects;
+            auto r = o->getObjectRect();
+            mark(coll ? solid : special, std::min(r.getMinX(), o->m_positionX), std::max(r.getMaxX(), o->m_positionX));
+            if (o->m_groups && o->m_groupCount > 0) {
+                if (levelMap.mobile.size() < MOBILE_MAX) {
+                    levelMap.mobile.push_back(o);
+                }
+                else {
+                    levelMap.mobileOk = false;
+                }
+            }
+        }
+        size_t cols = std::max(solid.size(), special.size());
+        levelMap.nextSolid.assign(cols + 1, NO_COL);
+        levelMap.nextSpecial.assign(cols + 1, NO_COL);
+        size_t empty = 0, specials = 0;
+        for (int c = static_cast<int>(cols) - 1; c >= 0; --c) {
+            bool hasSolid = c < static_cast<int>(solid.size()) && solid[c];
+            bool hasSpecial = c < static_cast<int>(special.size()) && special[c];
+            levelMap.nextSolid[c] = hasSolid ? c : levelMap.nextSolid[c + 1];
+            levelMap.nextSpecial[c] = hasSpecial ? c : levelMap.nextSpecial[c + 1];
+            empty += (!hasSolid && !hasSpecial) ? 1 : 0;
+            specials += hasSpecial ? 1 : 0;
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        say("level map: {} columns ({} empty), {} with orbs / pads / portals, {} objects, {} movable{} ({:.1f} ms)", cols, empty, specials,
+            objects, levelMap.mobile.size(), levelMap.mobileOk ? "" : "+ (open stretches off)", ms);
+    }
+
+    // first column of the map at or after `col` that has something (NO_COL = nothing)
+    int mapNext(std::vector<int> const& v, int col) {
+        if (col < 0) {
+            col = 0;
+        }
+        return col < static_cast<int>(v.size()) ? v[col] : NO_COL;
+    }
+
+    // [from, to] in x: what a click's prediction could reach (one block behind you, then the
+    // look-ahead at the speed you're really moving, plus two blocks). Uses the measured step,
+    // so physics bypass, TPS mods and CBF's split steps don't matter. False = unknown.
+    bool reachOf(PlayerObject* p, int ticks, float& from, float& to) {
+        float step = buf.tickDx;
+        if (!(step > 0.01f) || step > 60.f) {
+            return false;  // not moving right, or no step measured yet
+        }
+        float x = p->getPositionX();
+        from = x - 30.f;
+        to = x + step * static_cast<float>(ticks) + 60.f;
+        return true;
+    }
+
+    // Nothing the prediction could hit or use is in reach: no colliding object, no orb, pad or
+    // portal, and none of the objects a trigger could move is there right now either.
+    bool openAhead(PlayerObject* p1, PlayerObject* p2, int ticks) {
+        if (!levelMap.ready || !levelMap.mobileOk) {
+            return false;
+        }
+        for (auto* p : { p1, p2 }) {
+            if (!p) {
+                continue;
+            }
+            float from, to;
+            if (!reachOf(p, ticks, from, to)) {
+                return false;
+            }
+            int a = static_cast<int>(std::floor(from / SLICE));
+            int b = static_cast<int>(std::floor(to / SLICE));
+            if (mapNext(levelMap.nextSolid, a) <= b || mapNext(levelMap.nextSpecial, a) <= b) {
+                return false;
+            }
+            // objects a trigger can move get 20 blocks of room each way: they may be moving in
+            for (auto* o : levelMap.mobile) {
+                auto r = o->getObjectRect();
+                if (r.getMaxX() >= from - 600.f && r.getMinX() <= to + 600.f) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // an orb, pad or portal is in reach of this click (only then are they compared)
+    bool specialAhead(PlayerObject* p, int ticks) {
+        if (!levelMap.ready) {
+            return true;
+        }
+        float from, to;
+        if (!reachOf(p, ticks, from, to)) {
+            return true;
+        }
+        if (mapNext(levelMap.nextSpecial, static_cast<int>(std::floor(from / SLICE))) <= static_cast<int>(std::floor(to / SLICE))) {
+            return true;
+        }
+        for (auto* o : levelMap.mobile) {
+            if (hasType(INTERACT_TYPES | STOP_TYPES, o)) {
+                auto r = o->getObjectRect();
+                if (r.getMaxX() >= from && r.getMinX() <= to) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // --- your path, learned from your runs ---
+    // Every half block you pass, your height, gravity and mode are noted; once you've lived
+    // ~0.4 s past that spot, it joins the level's path (a band of heights per half block).
+    // Spots right after a delayed click are left out, so the mod never learns a path it put you on.
+    constexpr int PATH_MIN_PASSES = 2;      // a half block needs this many passes before it's checked
+    constexpr int PATH_MAX_SLICE = 400000;
+
+    struct PathSpot {
+        float yMin = 0.f;
+        float yMax = 0.f;
+        uint16_t n = 0;      // passes
+        uint16_t flags = 0;  // bit 0 normal gravity, bit 1 upside down, bits 2-9 the mode (MODE_NAMES order)
+    };
+    std::vector<PathSpot> pathSpots;
+    bool pathDirty = false;
+
+    struct PathSample {
+        int slice;
+        float y;
+        uint16_t flags;
+        int tick;
+    };
+    std::deque<PathSample> pathAttempt;  // this attempt's spots, not yet lived past
+    int pathLastSlice = INT_MIN;
+    int pathQuietUntil = INT_MIN;        // nothing is learned until this tick (a delayed click just happened)
+
+    uint16_t pathFlags(PlayerObject* p) {
+        return static_cast<uint16_t>((p->m_isUpsideDown ? 2u : 1u) | (1u << (2 + modeIndex(p, nullptr))));
+    }
+
+    std::filesystem::path pathFile() {
+        return Mod::get()->getSaveDir() / "memory" / (memoryKey + "_path_v1.txt");
+    }
+
+    void savePath() {
+        if (!pathDirty || memoryKey.empty()) {
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(pathFile().parent_path(), ec);
+        std::ofstream out(pathFile(), std::ios::trunc);
+        for (size_t i = 0; i < pathSpots.size(); ++i) {
+            auto const& s = pathSpots[i];
+            if (s.n > 0) {
+                out << i << ' ' << s.yMin << ' ' << s.yMax << ' ' << s.n << ' ' << s.flags << '\n';
+            }
+        }
+        pathDirty = false;
+    }
+
+    void loadPath() {
+        pathSpots.clear();
+        pathDirty = false;
+        pathAttempt.clear();
+        pathLastSlice = INT_MIN;
+        pathQuietUntil = INT_MIN;
+        if (memoryKey.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(pathFile(), ec)) {
+            return;
+        }
+        std::ifstream in(pathFile());
+        std::string line;
+        size_t spots = 0;
+        while (std::getline(in, line)) {
+            std::istringstream fields(line);
+            int slice;
+            PathSpot s;
+            unsigned n = 0, flags = 0;
+            if (!(fields >> slice >> s.yMin >> s.yMax >> n >> flags) || slice < 0 || slice >= PATH_MAX_SLICE || n == 0) {
+                continue;
+            }
+            s.n = static_cast<uint16_t>(std::min(n, 60000u));
+            s.flags = static_cast<uint16_t>(flags);
+            if (static_cast<int>(pathSpots.size()) <= slice) {
+                pathSpots.resize(slice + 1);
+            }
+            pathSpots[slice] = s;
+            ++spots;
+        }
+        // fades like level memory: opened again 12+ hours later, every spot counts a quarter less
+        auto written = std::filesystem::last_write_time(pathFile(), ec);
+        if (!ec && std::filesystem::file_time_type::clock::now() - written > std::chrono::hours(12)) {
+            for (auto& s : pathSpots) {
+                s.n = static_cast<uint16_t>(s.n * 3 / 4);
+            }
+            pathDirty = true;
+            savePath();
+        }
+        if (spots > 0 && buf.stayOnPath) {
+            say("path: {} half blocks of your path learned on this level", spots);
+        }
+    }
+
+    void forgetPath() {
+        pathSpots.clear();
+        pathAttempt.clear();
+        pathLastSlice = INT_MIN;
+        pathDirty = false;
+        if (!memoryKey.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(pathFile(), ec);
+        }
+    }
+
+    void pathCommit(PathSample const& s) {
+        if (s.slice < 0 || s.slice >= PATH_MAX_SLICE) {
+            return;
+        }
+        if (static_cast<int>(pathSpots.size()) <= s.slice) {
+            pathSpots.resize(s.slice + 1);
+        }
+        auto& spot = pathSpots[s.slice];
+        if (spot.n == 0) {
+            spot.yMin = spot.yMax = s.y;
+        }
+        else {
+            spot.yMin = std::min(spot.yMin, s.y);
+            spot.yMax = std::max(spot.yMax, s.y);
+        }
+        if (spot.n < 60000) {
+            ++spot.n;
+        }
+        spot.flags |= s.flags;
+        pathDirty = true;
+    }
+
+    // you died (or restarted): the spots you hadn't lived past yet aren't your path
+    void pathDropAttempt() {
+        pathAttempt.clear();
+        pathLastSlice = INT_MIN;
+    }
+
+    // you finished the level: everything this attempt counts
+    void pathCommitAttempt() {
+        for (auto const& s : pathAttempt) {
+            pathCommit(s);
+        }
+        pathAttempt.clear();
+        savePath();
+    }
+
+    // Every real tick of player 1 (after the game moved it, so after all of CBF's split steps).
+    void pathRecord(PlayLayer* layer, PlayerObject* p) {
+        if (!buf.learn || memoryKey.empty() || layer != buf.owner || layer->m_isPlatformer || p->m_isDead) {
+            return;
+        }
+        while (!pathAttempt.empty() && tickCount - pathAttempt.front().tick >= st(OUTCOME_TICKS)) {
+            pathCommit(pathAttempt.front());
+            pathAttempt.pop_front();
+        }
+        int slice = sliceOf(p);
+        if (slice == pathLastSlice) {
+            return;
+        }
+        pathLastSlice = slice;
+        if (slice < 0 || tickCount < pathQuietUntil || buf.autoReleased || buf.autoClicked) {
+            return;
+        }
+        if (pathAttempt.size() >= 4096) {
+            pathAttempt.pop_front();
+        }
+        pathAttempt.push_back({ slice, p->getPositionY(), pathFlags(p), tickCount });
+    }
+
+    // A player (or ghost) at a half block of your path with 2+ passes, outside its band (by
+    // more than `tol`) or in a gravity / mode you never had there.
+    bool offBand(PlayerObject* p, int slice) {
+        if (slice < 0 || slice >= static_cast<int>(pathSpots.size())) {
+            return false;
+        }
+        auto const& s = pathSpots[slice];
+        if (s.n < PATH_MIN_PASSES) {
+            return false;
+        }
+        float tol = (p->m_isDart || p->m_isShip) ? 30.f : 45.f;
+        float y = p->getPositionY();
+        uint16_t f = pathFlags(p);
+        return y < s.yMin - tol || y > s.yMax + tol || (s.flags & f) != f;
+    }
+
+    // --- the check itself, for one click's predictions ---
+    struct PathEvent {
+        uintptr_t key;  // the orb / portal, or 1 = gravity flipped up, 2 = flipped down
+        float x;        // where the ghost was
+        bool orb;
+    };
+
+    struct OnPath {
+        bool on = false;          // this click is checked (stay-on-path on); only runs with a delay are
+        bool band = false;        // the learned band applies (you're on your path right now)
+        bool events = false;      // orbs / portals / gravity flips are compared (some are in reach)
+        bool captureBase = false; // the next undelayed run is the one the others are compared to
+        bool allowOrb = false;    // orb alignment: orbs (and the gravity flips they make) may differ, portals may not
+        bool force = false;       // check this run even without a delay
+        bool offPath = false;     // the last run left your path
+        int offRuns = 0;          // runs this click that left your path
+        int lastSlice = INT_MIN;
+        int outside = 0;
+        bool checking = false;    // the current run is being checked
+        std::vector<PathEvent> runEvents;
+        std::vector<PathEvent> baseEvents;
+        float baseEndX = 0.f;
+    } onPath;
+
+    void onPathReset() {
+        onPath.on = onPath.band = onPath.events = onPath.captureBase = onPath.allowOrb = onPath.force = false;
+        onPath.checking = false;
+        onPath.offRuns = 0;
+    }
+
+    // called by the ghost hooks (orb used, portal taken, gravity flipped) for ghost 1
+    void onPathEvent(uintptr_t key, float x, bool orb) {
+        if (!onPath.on || !onPath.events || onPath.runEvents.size() >= 64) {
+            return;
+        }
+        onPath.runEvents.push_back({ key, x, orb });
+    }
+
+    // simulate(): a run starts
+    void onPathRunStart(int delay) {
+        onPath.offPath = false;
+        onPath.lastSlice = INT_MIN;
+        onPath.outside = 0;
+        onPath.runEvents.clear();
+        onPath.checking = onPath.on && (delay > 0 || onPath.force);
+    }
+
+    // simulate(): every tick of a checked run, once the delayed input fired. True = it left your path.
+    bool onPathStep(PlayerObject* g) {
+        if (!onPath.checking || !onPath.band) {
+            return false;
+        }
+        int slice = sliceOf(g);
+        if (slice == onPath.lastSlice) {
+            return false;
+        }
+        onPath.lastSlice = slice;
+        onPath.outside = offBand(g, slice) ? onPath.outside + 1 : 0;
+        return onPath.outside >= 2;  // a whole block out of the band, not one odd sample
+    }
+
+    // simulate(): the run is over. Same orbs / portals / gravity flips as your click, up to
+    // where your click's run ended? (The undelayed run is kept as the one to compare to.)
+    void onPathRunEnd(int delay, float endX) {
+        if (!onPath.on || !onPath.events) {
+            return;
+        }
+        if (delay == 0 && !onPath.force) {
+            if (onPath.captureBase) {
+                onPath.baseEvents = onPath.runEvents;
+                onPath.baseEndX = endX;
+                onPath.captureBase = false;
+            }
+            return;
+        }
+        if (!onPath.checking || onPath.offPath) {
+            return;
+        }
+        // orb alignment's whole job is using the orb (and in a chain, the ones after it), so
+        // there only the portals have to match
+        auto counts = [](PathEvent const& e) {
+            return e.x < onPath.baseEndX && (!onPath.allowOrb || (!e.orb && e.key > 2));
+        };
+        std::vector<uintptr_t> a, b;
+        for (auto const& e : onPath.baseEvents) {
+            if (counts(e)) {
+                a.push_back(e.key);
+            }
+        }
+        for (auto const& e : onPath.runEvents) {
+            if (counts(e)) {
+                b.push_back(e.key);
+            }
+        }
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        if (a != b) {
+            onPath.offPath = true;
+        }
     }
 
     void snapshotObject(GameObject* object) {
@@ -2735,6 +3189,7 @@ namespace {
         buf.lastOrbTick = -1;
         buf.laterOrbTouched = false;
         buf.orbUsedTick = -1;
+        onPathRunStart(delay);  // v3.1 stay on your path (does nothing with the setting off)
 
         bool second = dual && buf.ghost2 && p2;
         buf.simSecond = second;
@@ -2925,6 +3380,11 @@ namespace {
                 died = true;  // test 45: out of the route's band (not a real death)
                 break;
             }
+            if (tick >= delay && onPathStep(buf.ghost1)) {
+                died = true;  // v3.1: left your path (not a real death either)
+                onPath.offPath = true;
+                break;
+            }
             if (buf.recordPath) {
                 buf.recordPath->push_back(buf.ghost1->getPosition());
             }
@@ -2980,6 +3440,7 @@ namespace {
             ++groundTicks;
         }
 
+        float endX = buf.ghost1->getPositionX();  // v3.1: where this run ended (path check)
         restoreScripted();
         if (!movers.empty()) {
             placeMovers(0);  // back exactly where they were
@@ -3008,6 +3469,14 @@ namespace {
         }
         buf.lastRunSwitched = buf.ghostSwitched;
         buf.simulating = false;
+        // v3.1 stay on your path: a delayed run that left your path, or used other orbs /
+        // portals / gravity changes than your click, counts as no good, however long it lived
+        onPathRunEnd(delay, endX);
+        onPath.checking = false;
+        if (onPath.offPath) {
+            ++onPath.offRuns;
+            return 0;
+        }
         return safe ? horizon : survived;
     }
 
@@ -3166,6 +3635,7 @@ namespace {
     // once the click has used up its time, so one click can't stall a frame for long. The
     // search itself keeps its budget.
     void decided(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int releaseAfter) {
+        onPath.on = false;  // v3.1: the drift check / path view runs below aren't path-checked
         memoryNote(p1, delay);
         if (clickMs() > buf.budgetMs * 1.5) {
             finishDrift("");  // no time left for the debug runs this click
@@ -3235,6 +3705,12 @@ namespace {
                 buf.ghostShiftX = 0.f;
             }
         } reset;
+        struct OnPathOrbReset {
+            ~OnPathOrbReset() {
+                onPath.allowOrb = false;
+                onPath.captureBase = false;
+            }
+        } onPathOrbReset;
 
         // one timing k: your click k ticks from now; later orbs clicked on touch, then 3 / 6 /
         // 10 ticks into them if that dies. Returns ticks survived and whether your click used an orb.
@@ -3273,7 +3749,8 @@ namespace {
         };
 
         // the orb timing that worked at this spot on earlier runs is tried first
-        if (learned > 0 && learned <= maxDelay) {
+        // (v3.1 stay on your path: after your click's own run, which it's compared to)
+        if (!onPath.on && learned > 0 && learned <= maxDelay) {
             bool used;
             int ret = tryAt(learned, &used);
             if (used && ret >= horizon) {
@@ -3298,9 +3775,41 @@ namespace {
         }
 
         bool nowUsed;
+        onPath.captureBase = onPath.events;  // v3.1: delayed timings are compared to this run
         int now = tryAt(0, &nowUsed);
+        onPath.captureBase = false;
+        onPath.allowOrb = onPath.on;  // ...where only the portals have to match
         if (nowUsed && (now >= horizon || !buf.orbTiming)) {
             return 0;  // pressing now uses the orb and is safe: nothing to fix
+        }
+        // v3.1 stay on your path: a UFO / swing flap that is already safe without the orb is
+        // left alone, unless your learned path goes through the orb (the flap now leaves it)
+        bool flapper = p1->m_isBird || p1->m_isSwing || (p2 && (p2->m_isBird || p2->m_isSwing));
+        if (onPath.on && flapper && !nowUsed && now >= horizon) {
+            bool nowOff = false;
+            if (onPath.band) {
+                int runs = onPath.offRuns;
+                onPath.force = true;
+                SimEnd e;
+                simulate(layer, p1, p2, dual, 0, true, horizon, releaseAfter, horizon, &e);
+                onPath.force = false;
+                nowOff = onPath.offPath;
+                onPath.offRuns = runs;
+            }
+            if (!nowOff) {
+                if (buf.explain) {
+                    say("orb: your flap is safe without the orb, left alone (stay on your path)");
+                }
+                return 0;
+            }
+        }
+        if (onPath.on && learned > 0 && learned <= maxDelay) {
+            bool used;
+            int ret = tryAt(learned, &used);
+            if (used && ret >= horizon) {
+                *landed = ret;
+                return learned;
+            }
         }
         // every tick from just before the orb to the last tick inside it
         int from = nowUsed ? 1 : std::max(1, touch - 1);
@@ -3539,6 +4048,10 @@ namespace {
     bool crashFixed = false;  // the last search stopped for that reason
 
     bool sameCrash(int k, int ret, int base, int& streak) {
+        if (ret == 0 && onPath.offPath) {
+            streak = -1;  // v3.1: left your path, says nothing about where the crash is
+            return false;
+        }
         if (streak >= 0 && std::abs(k + ret - base) <= 1) {
             ++streak;
         }
@@ -3857,6 +4370,7 @@ namespace {
     std::string statsKey;
 
     void noteSave(PlayLayer* layer, int ticks) {
+        pathQuietUntil = tickCount + st(240);  // v3.1: the next second is the mod's doing, not your path
         int t = static_cast<int>(std::lround(ticks / stepScale()));
         int pct = std::clamp(static_cast<int>(layer->getCurrentPercent()), 0, 100);
         for (auto* s : { &attemptStats, &sessionStats }) {
@@ -3910,7 +4424,7 @@ namespace {
     // v2.58: the stage and low latency are no longer per level; they're the same everywhere.
     constexpr char const* PROFILE_KEYS[] = { "robust-saves", "orb-align", "orb-timing", "level-memory",
         "more-time-death-spots", "ship-buffer", "ufo-smart", "ball-smart", "swing-smart", "cbf-sync", "predict-moving-objects",
-        "training-mode" };
+        "training-mode", "stay-on-path" };
 
     struct Globals {
         bool have = false;
@@ -4493,6 +5007,32 @@ namespace {
             return false;
         }
 
+        // v3.1 stay on your path (experimental, off by default). Nothing in reach: no prediction
+        // at all, the click goes to the game as it is. Otherwise every delayed run of this click
+        // must stay on your path (see OnPath).
+        onPathReset();
+        struct OnPathGuard {
+            ~OnPathGuard() {
+                onPathReset();
+            }
+        } onPathGuard;
+        if (buf.stayOnPath) {
+            if (!levelMap.ready) {
+                buildLevelMap(layer);
+            }
+            if (openAhead(p1, p2, horizon)) {
+                if (buf.explain) {
+                    say("pass {}: nothing ahead (no prediction)", down ? "press" : "release");
+                }
+                memoryNote(p1, 0);
+                buf.appliedInput = down;
+                return false;
+            }
+            onPath.on = true;
+            onPath.band = !offBand(p1, sliceOf(p1));  // already off your usual path: a new way, not checked
+            onPath.events = specialAhead(p1, horizon + maxDelay);
+        }
+
         // Wave releases are predicted separately, so hold there. Robot jump height depends
         // on the hold, so use your usual robot hold (once known); everything else (cube,
         // ball, ufo, spider, swing) re-triggers while held, so model a tap.
@@ -4558,6 +5098,7 @@ namespace {
         buf.baseTouchedDown = false;
         buf.killerSeen = false;
         buf.baseEscape = -1;
+        onPath.captureBase = onPath.events;  // v3.1: your click's run is the one delayed runs are compared to
         int base = cubeStyleWave ? waveScore(layer, p1, p2, dual, 0, down, horizon, horizon, &end)
                  : robotPress    ? robotScore(layer, p1, p2, dual, 0, horizon, horizon, &end)
                  : spiderPress   ? spiderScore(layer, p1, p2, dual, 0, horizon, releaseAfter, horizon, &end)
@@ -4775,6 +5316,14 @@ namespace {
             buf.shift = 1;
             buf.queue.push_back(next);
             return true;
+        }
+        if (saved <= 0 && onPath.on && onPath.offRuns > 0) {
+            // v3.1: the delays that would change something took you off your path
+            say("off your path: {}{} left alone (dies in {}t; {} delayed runs went another way)", down ? "press" : "release", tickTag, base,
+                onPath.offRuns);
+            decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
+            buf.appliedInput = down;
+            return false;
         }
         if (saved <= 0) {
             say("no save: {}{} dies in {}t (max {}t, best +{}t -> {}t of {}){}", down ? "press" : "release", tickTag, base, maxDelay,
@@ -9021,6 +9570,7 @@ class BufferMenu : public geode::Popup {
         { "no-hitch-searches", "No-hitch searches", "Spreads heavy searches over frames" },
         { "level-memory", "Level memory", "Learns the spots you die at" },
         { "more-time-death-spots", "More time at deaths", "Holds a bit longer where you die" },
+        { "stay-on-path", "Stay on your path", "Experimental: no off-path saves" },
     };
     static constexpr Option HELPERS[] = {
         { "low-latency", "Low latency", "At most 1 frame of delay" },
@@ -10395,8 +10945,9 @@ private:
         pending.active = false;
         memoryDirty = true;
         saveMemory();
+        forgetPath();  // v3.1
         refreshHeatmap();
-        say("memory for this level cleared");
+        say("memory (and your learned path) for this level cleared");
         rebuildPage();
     }
 
@@ -10524,6 +11075,12 @@ $on_mod(Loaded) {
         Mod::get()->setSettingValue<bool>("per-level-settings", false);
         Mod::get()->setSavedValue("per-level-v262", true);
     }
+    // v3.1: "more time at deaths" holds back clicks that are already safe: switched off once
+    // (it can still be turned back on)
+    if (!Mod::get()->getSavedValue<bool>("more-time-v310", false)) {
+        Mod::get()->setSettingValue<bool>("more-time-death-spots", false);
+        Mod::get()->setSavedValue("more-time-v310", true);
+    }
     CBF_STEP("loaded: settings read, applying stage");
     readSettings();
     applyStage();
@@ -10634,6 +11191,8 @@ class $modify(BufPlayLayer, PlayLayer) {
         if (buf.appliedInput && buf.owner == this) {
             sendButton(this, false);
         }
+        pathDropAttempt();  // v3.1: the spots right before a death aren't your path
+        savePath();
         resetPending();
         buf.appliedInput = false;
         buf.autoReleased = false;
@@ -10656,6 +11215,8 @@ class $modify(BufPlayLayer, PlayLayer) {
         if (buf.owner) {
             forgetLeftLevel();
         }
+        forgetLevelMap();  // v3.1: built again on this level's first tick
+        pathDropAttempt();
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) {
             return false;
         }
@@ -10813,12 +11374,16 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.ghostLayer = nullptr;
         dropGhosts();  // with the ghosts gone this only clears pointers and state
         forgetAutoplay();
+        forgetLevelMap();  // v3.1
+        pathDropAttempt();
     }
 
     void onQuit() {
         benchFinish();
         benchFlush();
         benchRecording = false;
+        pathDropAttempt();  // v3.1
+        forgetLevelMap();
         saveMemory();
         restoreGlobals();
         buf.hintLabel = nullptr;
@@ -10831,6 +11396,9 @@ class $modify(BufPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
+        if (buf.stayOnPath && buf.owner == this && !autoplay.active) {
+            pathCommitAttempt();  // v3.1: you made it to the end, so all of this attempt is your path
+        }
         bool wasGenerating = autoplay.active && autoplay.layer == this && autoplay.generating;
         autoplayFinished(this);
         if (wasGenerating) {
@@ -10860,6 +11428,7 @@ class $modify(BufPlayLayer, PlayLayer) {
             autoplayDied(this);
         }
         triggerChecks.clear();  // v2.84
+        pathDropAttempt();  // v3.1
         attemptStartTick = tickCount;  // v2.84.3
         benchFinish();
         benchNeedStart = true;
@@ -11100,6 +11669,9 @@ class $modify(BufPlayerObject, PlayerObject) {
             }
             driftStep(this);
             memoryTick();
+            if (buf.stayOnPath && !levelMap.ready && buf.owner == layer) {
+                buildLevelMap(layer);  // v3.1: once per level, on its first tick (objects are all loaded by then)
+            }
             if (autoplay.active) {
                 autoplayTick(layer, this);
             }
@@ -11120,6 +11692,10 @@ class $modify(BufPlayerObject, PlayerObject) {
         if (isP1) {
             benchStep(this);
             buf.inRealUpdate = false;
+            // v3.1: your path, after the whole tick (CBF's split steps included) has moved you
+            if (buf.stayOnPath && !autoplay.active) {
+                pathRecord(layer, this);
+            }
             float dx = getPosition().x - buf.tickStartX;
             if (std::abs(dx) > 0.01f) {
                 buf.tickDx = dx;
@@ -11242,6 +11818,9 @@ class $modify(BufPlayerObject, PlayerObject) {
                 if (buf.orbUsedTick < 0) {
                     buf.orbUsedTick = buf.simTick;
                 }
+                if (this == buf.ghost1) {
+                    onPathEvent(reinterpret_cast<uintptr_t>(ring), getPositionX(), true);  // v3.1
+                }
             }
             return;
         }
@@ -11254,6 +11833,9 @@ class $modify(BufPlayerObject, PlayerObject) {
             buf.orbsUsed.insert(ring);
             if (buf.orbUsedTick < 0) {
                 buf.orbUsedTick = buf.simTick;
+            }
+            if (this == buf.ghost1) {
+                onPathEvent(reinterpret_cast<uintptr_t>(ring), getPositionX(), true);  // v3.1
             }
         }
         PlayerObject::startDashing(ring);
@@ -11317,7 +11899,8 @@ namespace {
                 pending.active = false;
                 memoryDirty = true;
                 saveMemory();
-                say("memory for this level cleared");
+                forgetPath();  // v3.1
+                say("memory (and your learned path) for this level cleared");
                 break;
         }
     }
@@ -11836,6 +12419,9 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                         (ghostTakePortal(player, object) || ghostTeleport(player, object) || ghostSoloPortal(object) ||
                             ghostDualPortal(player, object))) {
                         buf.harmless.insert(object);
+                        if (player == buf.ghost1) {
+                            onPathEvent(reinterpret_cast<uintptr_t>(object), ghostRect.getMidX(), false);  // v3.1
+                        }
                         continue;
                     }
                     buf.ghostHitPortal = true;
@@ -11980,6 +12566,9 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
     void flipGravity(PlayerObject* player, bool flip, bool noEffects) {
         if (buf.simulating) {
             if (buf.smart && isGhost(player)) {
+                if (player == buf.ghost1 && player->m_isUpsideDown != flip) {
+                    onPathEvent(flip ? 1 : 2, player->getPositionX(), false);  // v3.1: a gravity change
+                }
                 player->flipGravity(flip, true);
             }
             return;

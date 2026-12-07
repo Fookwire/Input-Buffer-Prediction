@@ -4,7 +4,7 @@
 		"win": "2.2081",
 		"ios": "2.2081"
 	},
-	"version": "v3.0.4",
+	"version": "v3.1.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -314,8 +314,14 @@
 		"more-time-death-spots": {
 			"type": "bool",
 			"name": "More time at spots you keep dying",
-			"description": "At a spot where level memory has seen you die 2+ times, an input that is only safe if your next input comes in time (wave / ship / UFO / spider) gets the small delay that pushes the crash furthest away, so you have more time to react. Normal play elsewhere is not affected. Needs Level memory.",
-			"default": true
+			"description": "At a spot where level memory has seen you die 2+ times, an input that is only safe if your next input comes in time (wave / ship / UFO / spider) gets the small delay that pushes the crash furthest away, so you have more time to react. This holds back inputs that are already safe, so it's off by default (v3.1). Normal play elsewhere is not affected. Needs Level memory.",
+			"default": false
+		},
+		"stay-on-path": {
+			"type": "bool",
+			"name": "Stay on your path (experimental)",
+			"description": "A delay is only used if it keeps you on the path you take (learned from your own runs, per level, with Level memory) and on the same orbs, portals and gravity changes as your click. If no delay does, your click goes through exactly as you made it. When a level loads, the mod maps where nothing can be hit, and clicks there skip the prediction completely. Safe UFO / swing flaps aren't moved onto orbs. Off: the mod works exactly as before.",
+			"default": false
 		},
 		"ship-spam-gap": {
 			"type": "int",
