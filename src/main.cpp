@@ -5451,13 +5451,15 @@ namespace online {
     }
 }
 
-    // test 91: the CBF icon, sized to a game button
-    CCSprite* cbfIcon(float size) {
-        auto* s = CCSprite::create("cbf-icon.png"_spr);
-        if (s && s->getContentSize().width > 0.f) {
-            s->setScale(size / s->getContentSize().width);
+    // v3.1.2: the CBF button in Geometry Dash style: the yellow CBF glyph on the game's green
+    // round button (the same base Geode uses for its own main menu button; the glyph is fitted
+    // to it). Null if the glyph is missing.
+    CCSprite* cbfIcon(CircleBaseSize size) {
+        auto* glyph = CCSprite::create("cbf-glyph.png"_spr);
+        if (!glyph || glyph->getContentSize().width <= 0.f) {
+            return nullptr;
         }
-        return s;
+        return CircleButtonSprite::create(glyph, CircleBaseColor::Green, size);
     }
 
     void manualUpdate();
@@ -11013,7 +11015,7 @@ static void addPauseButton(CCNode* pause) {
     if (!pause || pause->getChildByID("click-before-frames-menu"_spr)) {
         return;
     }
-    auto* sprite = cbfIcon(42.f);
+    auto* sprite = cbfIcon(CircleBaseSize::Medium);
     if (!sprite) {
         return;
     }
@@ -12163,9 +12165,10 @@ class $modify(BufMenuLayer, MenuLayer) {
             return false;
         }
         CBF_STEP("main menu: heart button");
-        auto* sprite = cbfIcon(46.f);  // test 91: the CBF icon (was a heart)
+        // v3.1.2: green GD button, the size of the other bottom-row buttons
+        auto* sprite = cbfIcon(CircleBaseSize::MediumAlt);
         if (!sprite) {
-            geode::log::error("cbf-icon.png missing, no menu button");
+            geode::log::error("cbf-glyph.png missing, no menu button");
             return true;
         }
         auto* item = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(BufMenuLayer::onBufferMenu));
