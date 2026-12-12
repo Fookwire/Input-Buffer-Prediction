@@ -37,13 +37,6 @@
 #include <Geode/modify/RingObject.hpp>
 #ifdef GEODE_IS_WINDOWS
 #include <Windows.h>
-#include <psapi.h>  // v3.1.1: memory readout
-#endif
-#if defined(GEODE_IS_IOS) || defined(GEODE_IS_MACOS)
-#include <mach/mach.h>  // v3.1.1: memory readout
-#endif
-#ifdef GEODE_IS_IOS
-#include <os/proc.h>  // v3.1.1: how much memory is left before iOS closes the game
 #endif
 #include <ctime>
 #include <algorithm>
@@ -436,15 +429,8 @@ namespace {
 
     // In-game console (F9): current stage + the same live log the Windows console shows.
     // Hidden by default; only touched when open, so it costs nothing while closed.
-    // v3.1.1: the panel, path and heatmap nodes belong to the level that's open (one that went away
-    // without onQuit freed them, and the menu can still be opened from the main menu)
-    bool levelNodesLive() {
-        auto* layer = GameManager::get()->m_playLayer;
-        return layer && (!buf.owner || buf.owner == layer);
-    }
-
     void refreshPanel() {
-        if (!buf.panel || !levelNodesLive()) {
+        if (!buf.panel) {
             return;
         }
         buf.panel->setVisible(buf.panelOpen);
@@ -936,8 +922,6 @@ namespace {
             buf.ticksWave * TICK, buf.train ? " [training]" : "");
     }
 
-    void releaseParked();
-
     void dropGhosts() {
 #ifdef GEODE_IS_ANDROID
         // v2.87 Android: the ghosts are linked to the level that is closing, and deleting them
@@ -960,7 +944,6 @@ namespace {
             buf.ghostLayer->release();
             buf.ghostLayer = nullptr;
         }
-        releaseParked();  // v3.1.1: after the ghosts (a level that went away without onQuit clears the list first)
 #endif
         // panel nodes are owned by the PlayLayer
         buf.panel = nullptr;
@@ -3054,72 +3037,11 @@ namespace {
         }
     }
 
-    // v3.1.1: what a ghost added to the level is still taken off it straight away (no early
-    // flashes), but kept alive ("parked") until the ghosts are made again. The game or the ghost
-    // itself can still point at such a node (a dash sprite, an effect list); freeing it at once
-    // left that pointer on freed memory, and the next ghost dash or effect wrote into it. That
-    // crashed later, anywhere, and more the longer you played (worst on iOS, where ghosts run more
-    // effects). Android keeps freeing at once: its ghosts are never deleted (v2.87), so parked
-    // nodes would only pile up there.
-    std::vector<CCNode*> parkedNodes;
-    size_t ghostBase = 0;  // ghostLoad() right after the ghosts were made
-    int ghostRenewals = 0;
-
-    // one of a ghost's own parts: the ghost keeps using it, so it's only hidden, never taken off
-    bool ghostOwns(CCNode* n) {
-        for (auto* g : { buf.ghost1, buf.ghost2 }) {
-            if (!g) {
-                continue;
-            }
-            CCNode* own[] = { g->m_dashFireSprite, g->m_dashSpritesContainer, g->m_dashParticles, g->m_regularTrail, g->m_shipStreak,
-                g->m_waveTrail, g->m_ghostTrail, g->m_robotSprite, g->m_spiderSprite, g->m_playerGroundParticles, g->m_trailingParticles,
-                g->m_shipClickParticles, g->m_vehicleGroundParticles, g->m_ufoClickParticles, g->m_robotBurstParticles,
-                g->m_swingBurstParticles1, g->m_swingBurstParticles2, g->m_landParticles0, g->m_landParticles1 };
-            for (auto* o : own) {
-                if (o && o == n) {
-                    return true;
-                }
-            }
-            if (g->m_particleSystems && g->m_particleSystems->containsObject(n)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void releaseParked() {
-        for (auto* n : parkedNodes) {
-            n->release();
-        }
-        parkedNodes.clear();
-    }
-
     void sweepLevelNodes() {
         for (auto const& m : levelMarks) {
             auto* kids = m.node->getChildren();
-            if (!kids || kids->count() <= m.count) {
-                continue;
-            }
-            std::vector<CCNode*> added;
-            for (unsigned i = m.count; i < kids->count(); ++i) {
-                added.push_back(static_cast<CCNode*>(kids->objectAtIndex(i)));
-            }
-            for (auto it = added.rbegin(); it != added.rend(); ++it) {
-                auto* node = *it;
-                if (!node) {
-                    continue;
-                }
-                if (ghostOwns(node)) {
-                    node->setVisible(false);
-                    continue;
-                }
-#ifdef GEODE_IS_ANDROID
-                m.node->removeChild(node, true);
-#else
-                node->retain();
-                m.node->removeChild(node, true);  // with cleanup: its actions and schedules stop
-                parkedNodes.push_back(node);
-#endif
+            while (kids && kids->count() > m.count) {
+                m.node->removeChild(static_cast<CCNode*>(kids->lastObject()), true);
             }
         }
         levelMarks.clear();
@@ -3141,70 +3063,6 @@ namespace {
         buf.orbsUsed.clear();
         buf.simDisabled.clear();
         buf.simEnabled.clear();
-    }
-
-    // v3.1.1: nodes and running actions in a node tree
-    void countTree(CCNode* n, size_t& nodes, size_t& actions) {
-        ++nodes;
-        actions += n->numberOfRunningActions();
-        if (auto* kids = n->getChildren()) {
-            for (auto* c : CCArrayExt<CCNode*>(kids)) {
-                if (c) {
-                    countTree(c, nodes, actions);
-                }
-            }
-        }
-    }
-
-    // how much the ghosts carry: their nodes (with their effects) and actions, plus parked nodes
-    size_t ghostLoad(size_t* nodesOut = nullptr, size_t* actionsOut = nullptr) {
-        size_t nodes = 0, actions = 0;
-        if (buf.ghostLayer) {
-            countTree(buf.ghostLayer, nodes, actions);
-        }
-        if (nodesOut) {
-            *nodesOut = nodes;
-        }
-        if (actionsOut) {
-            *actionsOut = actions;
-        }
-        return nodes + actions + parkedNodes.size();
-    }
-
-    bool ghostsBuiltUp() {
-        return ghostLoad() > ghostBase + 300 || parkedNodes.size() > 1500;
-    }
-
-    // v3.1.1: the ghosts made again, fresh. They used to live through every attempt of a level, and
-    // what the game builds up in a player (animations, effects, lazily made sprites) piled up in
-    // them until you left the level. Only called where nothing still holds the old ghosts: at the
-    // start of an attempt and after a click. Not on Android (ghosts are never deleted there, v2.87).
-    void renewGhosts(PlayLayer* layer) {
-#ifndef GEODE_IS_ANDROID
-        if (!layer || buf.simulating || buf.owner != layer || !buf.ghost1) {
-            return;
-        }
-        for (auto** g : { &buf.ghost1, &buf.ghost2 }) {
-            if (*g) {
-                (*g)->removeFromParentAndCleanup(true);
-                (*g)->release();
-                *g = nullptr;
-            }
-        }
-        if (buf.ghostLayer) {
-            buf.ghostLayer->removeAllChildrenWithCleanup(true);
-            buf.ghostLayer->release();
-            buf.ghostLayer = nullptr;
-        }
-        releaseParked();  // the ghosts that could point at them are gone
-        buf.ghost1 = makeGhost(layer);
-        buf.ghost2 = makeGhost(layer);
-        buf.ghostLayerBase = buf.ghostLayer->getChildrenCount();
-        ghostBase = ghostLoad();
-        ++ghostRenewals;
-#else
-        (void)layer;
-#endif
     }
 
     void advanceGhost(PlayerObject* ghost, float dt) {
@@ -4657,7 +4515,7 @@ namespace {
     // brighter where you die more.
     void refreshHeatmap() {
         auto* layer = GameManager::get()->m_playLayer;
-        if (!buf.heatNode || !layer || !layer->m_progressBar || !levelNodesLive()) {
+        if (!buf.heatNode || !layer || !layer->m_progressBar) {
             return;
         }
         buf.heatNode->clear();
@@ -6066,33 +5924,25 @@ namespace online {
         std::filesystem::create_directories(macroDir(), ec);
         std::optional<Macro> found;
         std::string why;
-        // v3.1.1: a file the folder walk can't handle (a name Windows can't convert, a file removed
-        // mid-walk) throws; that was an uncaught exception, i.e. a crash. Now it's just "no macro".
-        try {
-            for (auto const& e : std::filesystem::directory_iterator(macroDir(), ec)) {
-                auto name = e.path().filename().string();
-                bool named = id > 0 && name.rfind(std::to_string(id) + ".", 0) == 0;
-                auto ext = e.path().extension().string();
-                if (!e.is_regular_file() || (ext != ".gdr" && ext != ".json")) {
-                    continue;
-                }
-                std::string err;
-                auto m = readMacro(e.path(), err);
-                if (!m) {
-                    if (named) {
-                        why = fmt::format("{}: {}", name, err);
-                    }
-                    continue;
-                }
-                if (named || (id > 0 && m->levelId == id)) {
-                    found = std::move(m);
-                    break;
-                }
+        for (auto const& e : std::filesystem::directory_iterator(macroDir(), ec)) {
+            auto name = e.path().filename().string();
+            bool named = id > 0 && name.rfind(std::to_string(id) + ".", 0) == 0;
+            auto ext = e.path().extension().string();
+            if (!e.is_regular_file() || (ext != ".gdr" && ext != ".json")) {
+                continue;
             }
-        }
-        catch (std::exception const& ex) {
-            found.reset();
-            why = fmt::format("the macro folder couldn't be read ({})", ex.what());
+            std::string err;
+            auto m = readMacro(e.path(), err);
+            if (!m) {
+                if (named) {
+                    why = fmt::format("{}: {}", name, err);
+                }
+                continue;
+            }
+            if (named || (id > 0 && m->levelId == id)) {
+                found = std::move(m);
+                break;
+            }
         }
         if (!found) {
             if (!why.empty()) {
@@ -6705,10 +6555,6 @@ namespace online {
         say("Click Between Frames: switched off while the macro plays{} (back when autoplay stops)", bypass ? ", and its Physics Bypass" : "");
     }
 
-    // v3.1.1: autoplay was switched off in a level that's still open: its saved states (112 hidden
-    // players, tens of MB on a phone) are let go of on your next physics step, outside any prediction
-    bool snapsToFree = false;
-
     void stopAutoplay(char const* why) {
         if (cbfOverridden) {
             cbfRestore();
@@ -6718,7 +6564,6 @@ namespace online {
         }
         auto* layer = GameManager::get()->m_playLayer;
         if (layer && layer == autoplay.layer) {
-            snapsToFree = true;
             endGenerating("stopped");
             if (autoplay.trailNode) {
                 autoplay.trailNode->removeFromParent();
@@ -7515,14 +7360,6 @@ namespace online {
         }
     }
 
-    // test 57: the pathfinder's own saved states (kept apart from the route's)
-    bool pfActive = false;
-    int pfStepLen = 0;
-    PlayerObject* pfOut = nullptr;
-    bool pfOutHeld = false;
-    bool pfOutB = false;
-    float pfOutLo = 0.f, pfOutHi = 0.f;
-
     void dropSnaps(bool release) {
 #ifdef GEODE_IS_ANDROID
         release = false;  // like the ghosts (v2.87): never deleted while a level closes on Android
@@ -7543,121 +7380,15 @@ namespace online {
         stepChk = {};
         snapLayer = nullptr;
         snapOwner = nullptr;
-        pfOut = nullptr;  // v3.1.1: one of the states just let go of
-        pfActive = false;
-        snapsToFree = false;
     }
 
-    // v3.1.1: memory readout. The process's memory, in MB (-1 = unknown).
-    double memNowMb() {
-#if defined(GEODE_IS_IOS) || defined(GEODE_IS_MACOS)
-        task_vm_info_data_t info {};
-        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
-            return static_cast<double>(info.phys_footprint) / (1024.0 * 1024.0);
-        }
-        return -1.0;
-#elif defined(GEODE_IS_WINDOWS)
-        PROCESS_MEMORY_COUNTERS_EX pmc {};
-        pmc.cb = sizeof(pmc);
-        if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
-            return static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
-        }
-        return -1.0;
-#elif defined(GEODE_IS_ANDROID)
-        long pages = 0, resident = 0;
-        if (FILE* f = std::fopen("/proc/self/statm", "r")) {
-            if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) {
-                resident = 0;
-            }
-            std::fclose(f);
-        }
-        return resident > 0 ? static_cast<double>(resident) * 4096.0 / (1024.0 * 1024.0) : -1.0;
-#else
-        return -1.0;
-#endif
-    }
-
-    // iOS: how much more memory the game may use before iOS closes it (-1 = unknown / not iOS)
-    double memLeftMb() {
-#ifdef GEODE_IS_IOS
-        if (__builtin_available(iOS 13.0, *)) {
-            size_t left = os_proc_available_memory();
-            if (left > 0) {
-                return static_cast<double>(left) / (1024.0 * 1024.0);
-            }
-        }
-#endif
-        return -1.0;
-    }
-
-    struct Health {
-        double levelStartMb = -1.0;
-        double lastMb = -1.0;
-        std::chrono::steady_clock::time_point lastCheck {};
-        std::chrono::steady_clock::time_point lastLine {};
-        bool lowWarned = false;
-    } health;
-
-    // one line in Geode's log file (kept after a crash) and in the mod's log (Copy Log)
-    void healthLine(char const* why) {
-        double now = memNowMb();
-        double left = memLeftMb();
-        size_t nodes = 0, actions = 0;
-        ghostLoad(&nodes, &actions);
-        std::string mem = now >= 0.0 ? fmt::format("{:.0f} MB", now) : std::string("? MB");
-        if (now >= 0.0 && health.levelStartMb >= 0.0) {
-            mem += fmt::format(" ({:+.0f} this level)", now - health.levelStartMb);
-        }
-        if (left >= 0.0) {
-            mem += fmt::format(", {:.0f} MB left before iOS closes the game", left);
-        }
-        auto line = fmt::format("memory{}: {} | ghosts {} nodes, {} actions, {} parked, made again {}x | autoplay states {}", why, mem, nodes,
-            actions, parkedNodes.size(), ghostRenewals, snapAll.size());
-        geode::log::info("{}", line);
-        say("{}", line);
-        health.lastMb = now;
-        health.lastLine = std::chrono::steady_clock::now();
-    }
-
-    void healthStart() {
-        health = {};
-        health.levelStartMb = memNowMb();
-        health.lastCheck = std::chrono::steady_clock::now();
-        healthLine(" (level start)");
-    }
-
-    // every physics step of yours (outside predictions): a cheap check every 2 s (real time), a
-    // line every minute or when memory grew 100 MB; on iOS, fresh ghosts and no autoplay states
-    // when it's low
-    void healthTick(PlayLayer* layer) {
-        if (buf.owner != layer || buf.simulating) {
-            return;
-        }
-        if (snapsToFree && !autoplay.active) {
-            dropSnaps(true);  // autoplay was switched off: its 112 hidden players go (v3.1.1)
-        }
-        auto clock = std::chrono::steady_clock::now();
-        if (clock - health.lastCheck < std::chrono::seconds(2)) {
-            return;
-        }
-        health.lastCheck = clock;
-        double now = memNowMb();
-        double left = memLeftMb();
-        if (left >= 0.0 && left < 150.0 && !health.lowWarned) {
-            health.lowWarned = true;
-            renewGhosts(layer);
-            if (!autoplay.active && !snapAll.empty()) {
-                dropSnaps(true);
-            }
-            healthLine(" (iOS is low on memory: ghosts made again)");
-            return;
-        }
-        bool grew = now >= 0.0 && health.lastMb >= 0.0 && now - health.lastMb >= 100.0;
-        if (grew || clock - health.lastLine >= std::chrono::seconds(60)) {
-            healthLine(grew ? " (grew 100 MB)" : "");
-        }
-    }
+    // test 57: the pathfinder's own saved states (kept apart from the route's)
+    bool pfActive = false;
+    int pfStepLen = 0;
+    PlayerObject* pfOut = nullptr;
+    bool pfOutHeld = false;
+    bool pfOutB = false;
+    float pfOutLo = 0.f, pfOutHi = 0.f;
 
     void pfSink(int rel, PlayerObject* ghost, bool held) {
         if (rel != pfStepLen || pfOut || pfFree.empty()) {
@@ -11060,7 +10791,7 @@ private:
         }
         else {
             buf.showPath = value;
-            if (buf.pathNode && levelNodesLive()) {
+            if (buf.pathNode) {
                 buf.pathNode->clear();
             }
         }
@@ -11510,8 +11241,6 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.ghost1 = makeGhost(this);
         buf.ghost2 = makeGhost(this);
         buf.ghostLayerBase = buf.ghostLayer->getChildrenCount();
-        ghostBase = ghostLoad();  // v3.1.1
-        ghostRenewals = 0;
 
         // In-game console (F9): hidden unless the player opens it.
         constexpr float W = PANEL_W;
@@ -11627,7 +11356,6 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.rapid = 0;
         forgetPress();
         buf.owner = this;
-        healthStart();  // v3.1.1: memory at level start
         return true;
     }
 
@@ -11645,7 +11373,6 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.ghost1 = nullptr;
         buf.ghost2 = nullptr;
         buf.ghostLayer = nullptr;
-        parkedNodes.clear();  // v3.1.1: forgotten, not released (never touched, like the ghosts)
         dropGhosts();  // with the ghosts gone this only clears pointers and state
         forgetAutoplay();
         forgetLevelMap();  // v3.1
@@ -11653,9 +11380,6 @@ class $modify(BufPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
-        if (buf.owner == this) {
-            healthLine(" (leaving the level)");  // v3.1.1
-        }
         benchFinish();
         benchFlush();
         benchRecording = false;
@@ -11731,13 +11455,6 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.autoClicked = false;
         drift.active = false;
         PlayLayer::resetLevel();
-        // v3.1.1: fresh ghosts for every attempt (autoplay's hidden run restarts many times a second:
-        // there every 50 restarts, or when they've built up)
-        static int hiddenResets = 0;
-        bool hidden = autoplay.active && autoplay.generating;
-        if (!hidden || ++hiddenResets % 50 == 0 || ghostsBuiltUp()) {
-            renewGhosts(this);
-        }
         // v2.85: start every attempt from the game's own button state. A release you made while
         // your icon was dead never reached the mod, so it still thought you were holding and
         // pressed for you as the attempt started (the cube jumped by itself until you clicked).
@@ -11976,7 +11693,6 @@ class $modify(BufPlayerObject, PlayerObject) {
         if (isP1) {
             benchStep(this);
             buf.inRealUpdate = false;
-            healthTick(layer);  // v3.1.1: memory readout (a check every 2 s)
             // v3.1: your path, after the whole tick (CBF's split steps included) has moved you
             if (buf.stayOnPath && !autoplay.active) {
                 pathRecord(layer, this);
@@ -12778,11 +12494,6 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             auto start = std::chrono::steady_clock::now();
             bool held = intercept(this, down, isPlayer1);
             sweepGhostLayer();
-            // v3.1.1: a long attempt: the ghosts are made again once they've built up (nothing holds
-            // the old ones once the click is decided)
-            if (auto* pl = GameManager::get()->m_playLayer; pl && pl == buf.owner && ghostsBuiltUp()) {
-                renewGhosts(pl);
-            }
             if (buf.perfLog && buf.simRuns > 0) {
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 say("perf: {:.2f} ms, {} runs, {} ghost ticks ({:.1f} us/tick)", ms, buf.simRuns, buf.simTicks,
