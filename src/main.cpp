@@ -1048,6 +1048,23 @@ namespace {
         }
     }
 
+    // v3.2.0: GD 2.2091 on iOS has PlayerObject::stopParticles built into its callers (no
+    // address to call), so stop the player's particle systems the way it does
+    void stopGhostParticles(PlayerObject* p) {
+#ifdef GEODE_IS_IOS
+        for (auto* ps : { p->m_playerGroundParticles, p->m_trailingParticles, p->m_shipClickParticles,
+                          p->m_vehicleGroundParticles, p->m_ufoClickParticles, p->m_robotBurstParticles,
+                          p->m_dashParticles, p->m_swingBurstParticles1, p->m_swingBurstParticles2,
+                          p->m_landParticles0, p->m_landParticles1 }) {
+            if (ps) {
+                ps->stopSystem();
+            }
+        }
+#else
+        p->stopParticles();
+#endif
+    }
+
     void copyState(PlayerObject* ghost, PlayerObject* real) {
         ghost->setVisible(false);
         ghost->resetTouchedRings(true);
@@ -3481,9 +3498,9 @@ namespace {
         // v2.78.3: a ghost that used an orb or dashed started its particles (orb burst, dash
         // fire) right where the orb is, before you got there
         if (buf.firstOrbTick >= 0) {
-            buf.ghost1->stopParticles();
+            stopGhostParticles(buf.ghost1);
             if (buf.ghost2) {
-                buf.ghost2->stopParticles();
+                stopGhostParticles(buf.ghost2);
             }
         }
         buf.lastRunSwitched = buf.ghostSwitched;
